@@ -21,6 +21,11 @@
 # showcasing its ability to handle complex contacts while ensuring it
 # remains intersection-free.
 #
+# It also computes a force-feedback signal for the robot hand: the net
+# penalty contact force the cloth exerts on the gripper is accumulated
+# from the cloth-rigid soft contacts and displayed as an arrow at the
+# end effector together with a scalar readout of its magnitude.
+#
 # Command: python -m newton.examples cloth_franka
 #
 ###########################################################################
@@ -60,6 +65,61 @@ def compute_ee_delta(
     ang_diff = rot_des * wp.quat_inverse(rot)
     # compute pose difference between end effector and target
     ee_delta[world_id] = wp.spatial_vector(pos_diff[0], pos_diff[1], pos_diff[2], ang_diff[0], ang_diff[1], ang_diff[2])
+
+
+@wp.kernel
+def compute_gripper_contact_force(
+    soft_contact_count: wp.array(dtype=int),
+    soft_contact_particle: wp.array(dtype=int),
+    soft_contact_shape: wp.array(dtype=int),
+    soft_contact_body_pos: wp.array(dtype=wp.vec3),
+    soft_contact_normal: wp.array(dtype=wp.vec3),
+    particle_q: wp.array(dtype=wp.vec3),
+    particle_radius: wp.array(dtype=float),
+    shape_body: wp.array(dtype=int),
+    shape_is_gripper: wp.array(dtype=int),
+    body_q: wp.array(dtype=wp.transform),
+    contact_ke: float,
+    # outputs
+    gripper_force: wp.array(dtype=wp.vec3),
+):
+    """Accumulate the penalty contact force the cloth exerts on the robot gripper.
+
+    Iterates over the body-particle (cloth-rigid) soft contacts and, for every
+    contact whose shape belongs to the gripper, evaluates the normal penetration
+    force ``ke * penetration`` and applies Newton's third law to obtain the
+    reaction force felt by the robot hand. This provides a force-feedback signal
+    even though the robot itself is driven kinematically (one-way coupling).
+    """
+    tid = wp.tid()
+    if tid >= soft_contact_count[0]:
+        return
+
+    shape = soft_contact_shape[tid]
+    if shape < 0 or shape_is_gripper[shape] == 0:
+        return
+
+    particle_idx = soft_contact_particle[tid]
+    if particle_idx < 0:
+        return
+
+    body_id = shape_body[shape]
+    if body_id < 0:
+        return
+
+    # Contact point on the body surface, expressed in world space.
+    cp_world = wp.transform_point(body_q[body_id], soft_contact_body_pos[tid])
+    n = soft_contact_normal[tid]
+    radius = particle_radius[particle_idx]
+    # Positive when the particle overlaps the body surface.
+    penetration_depth = -(wp.dot(n, particle_q[particle_idx] - cp_world) - radius)
+    if penetration_depth <= 0.0:
+        return
+
+    # The body pushes the particle outward along +n, so by Newton's third law the
+    # reaction force the cloth exerts on the gripper points along -n.
+    f_on_gripper = -contact_ke * penetration_depth * n
+    wp.atomic_add(gripper_force, 0, f_on_gripper)
 
 
 def compute_body_jacobian(
@@ -285,6 +345,9 @@ class Example:
         # Ensure FK evaluation (for non-MuJoCo solvers):
         newton.eval_fk(self.model, self.model.joint_q, self.model.joint_qd, self.state_0)
 
+        # set up robot hand (gripper) force feedback
+        self.set_up_force_feedback()
+
         # graph capture
         if self.add_cloth:
             self.capture()
@@ -322,6 +385,85 @@ class Example:
         self.J_shape = wp.array((out_dim, in_dim), dtype=int)
         self.ee_delta = wp.empty(1, dtype=wp.spatial_vector)
         self.initial_pose = self.model.joint_q.numpy()
+
+    def set_up_force_feedback(self):
+        """Prepare buffers used to report the contact force felt by the robot hand.
+
+        The gripper is identified by the bodies whose name contains ``hand`` or
+        ``finger`` (falling back to the last three articulation bodies), and a
+        per-shape mask marks which collision shapes belong to it.
+        """
+        # visualization/scaling parameters
+        self.force_vis_scale = 0.02  # meters of arrow per unit of force
+        self.gripper_force_mag = 0.0
+        self.max_gripper_force = 0.0
+
+        self.enable_force_feedback = self.add_cloth and self.add_robot
+        if not self.enable_force_feedback:
+            return
+
+        # identify gripper bodies by name, with a positional fallback
+        gripper_body_ids = [
+            i for i, name in enumerate(self.model.body_key) if ("hand" in name.lower() or "finger" in name.lower())
+        ]
+        if not gripper_body_ids:
+            gripper_body_ids = list(range(max(0, self.bodies_per_world - 3), self.bodies_per_world))
+        self.gripper_body_ids = gripper_body_ids
+
+        # build a per-shape mask (1 if the shape is attached to a gripper body)
+        gripper_body_set = set(gripper_body_ids)
+        shape_body = self.model.shape_body.numpy()
+        shape_is_gripper = np.array(
+            [1 if int(b) in gripper_body_set else 0 for b in shape_body], dtype=np.int32
+        )
+        self.shape_is_gripper = wp.array(shape_is_gripper, dtype=int, device=self.model.device)
+
+        # accumulator for the net contact force acting on the gripper
+        self.gripper_force = wp.zeros(1, dtype=wp.vec3, device=self.model.device)
+
+        # arrow endpoints (world space) for rendering the feedback vector
+        self.force_arrow_start = wp.zeros(1, dtype=wp.vec3, device=self.model.device)
+        self.force_arrow_end = wp.zeros(1, dtype=wp.vec3, device=self.model.device)
+        self.force_arrow_color = wp.array([wp.vec3(1.0, 0.1, 0.1)], dtype=wp.vec3, device=self.model.device)
+
+    def compute_force_feedback(self):
+        """Evaluate the contact force the cloth exerts on the robot hand this frame."""
+        if not self.enable_force_feedback:
+            return
+
+        self.gripper_force.zero_()
+        wp.launch(
+            compute_gripper_contact_force,
+            dim=self.contacts.soft_contact_max,
+            inputs=[
+                self.contacts.soft_contact_count,
+                self.contacts.soft_contact_particle,
+                self.contacts.soft_contact_shape,
+                self.contacts.soft_contact_body_pos,
+                self.contacts.soft_contact_normal,
+                self.state_0.particle_q,
+                self.model.particle_radius,
+                self.model.shape_body,
+                self.shape_is_gripper,
+                self.state_0.body_q,
+                float(self.soft_contact_ke),
+            ],
+            outputs=[self.gripper_force],
+            device=self.model.device,
+        )
+
+        force = self.gripper_force.numpy()[0]
+        self.gripper_force_mag = float(np.linalg.norm(force))
+        self.max_gripper_force = max(self.max_gripper_force, self.gripper_force_mag)
+
+        # place the visualization arrow at the end-effector origin
+        body_q = self.state_0.body_q.numpy()
+        ee_tf = body_q[self.endeffector_id]
+        ee_pos = wp.transform_point(wp.transform(*ee_tf), wp.transform_get_translation(self.endeffector_offset))
+        start = np.array([ee_pos[0], ee_pos[1], ee_pos[2]], dtype=np.float32)
+        end = start + force * self.force_vis_scale
+        self.force_arrow_start.assign(start.reshape(1, 3))
+        self.force_arrow_end.assign(end.reshape(1, 3))
 
     def capture(self):
         if wp.get_device().is_cuda:
@@ -509,6 +651,9 @@ class Example:
         else:
             self.simulate()
 
+        # read back the contact force felt by the robot hand
+        self.compute_force_feedback()
+
         self.sim_time += self.frame_dt
 
     def simulate(self):
@@ -562,6 +707,18 @@ class Example:
 
         self.viewer.begin_frame(self.sim_time)
         self.viewer.log_state(self.state_0)
+
+        if self.enable_force_feedback:
+            # scalar readout of the gripper contact force magnitude
+            self.viewer.log_scalar("/gripper_contact_force", self.gripper_force_mag)
+            # arrow showing the direction/magnitude of the force on the hand
+            self.viewer.log_lines(
+                "/gripper_contact_force",
+                starts=self.force_arrow_start,
+                ends=self.force_arrow_end,
+                colors=self.force_arrow_color,
+            )
+
         self.viewer.end_frame()
 
     def test_final(self):
@@ -583,6 +740,13 @@ class Example:
             "body velocities are within a reasonable range",
             lambda q, qd: max(abs(qd)) < 0.7,
         )
+
+        if self.enable_force_feedback:
+            # the reported gripper force feedback must stay finite and bounded
+            assert np.isfinite(self.gripper_force_mag), "gripper contact force is not finite"
+            assert 0.0 <= self.max_gripper_force < 1.0e3, (
+                f"gripper contact force out of range: {self.max_gripper_force}"
+            )
 
 
 if __name__ == "__main__":
